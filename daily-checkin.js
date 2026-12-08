@@ -224,20 +224,65 @@ function msUntilNextCheckin(timeList) {
 }
 
 // ---------------- WorkBuddy ----------------
+// WorkBuddy 5.x 将登录凭据以 {$wbEncrypted:1, envelope} 形式落盘，算法 AES-256-GCM。
+// 密钥 key = sha256(secret)，secret 由客户端 native 模块（workbuddyStorage）托管，
+// 实测长期稳定（keyblob 73 天未变、keyId 恒定），故首次提取后缓存即可离线解密。
+const WB_AAD_PREFIX = Buffer.from('WB-AAD\0', 'ascii');
+const WB_FRAMING_TAG = { file: 'WBEF1', field: 'WBEV1', record: 'WBER1', stream: 'WBES1' };
+const WB_FRAMING_BYTE = { file: 1, field: 2, record: 3, stream: 4 };
+
+function loadWorkbuddySecret() {
+  const p = path.join(BASE_DIR, 'workbuddy-secret.txt');
+  try {
+    const s = fs.readFileSync(p, 'utf8').trim();
+    return s || null;
+  } catch { return null; }
+}
+
+function deriveWorkbuddyKey(secret) {
+  const key = crypto.createHash('sha256').update(Buffer.from(secret, 'utf8')).digest();
+  return { key, keyId: crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) };
+}
+
+// 复刻客户端 buildAuthenticatedContextAad（sym-v1 + field framing）
+function decryptWorkbuddyField(wrapper, keyInfo) {
+  const env = JSON.parse(Buffer.from(wrapper.envelope, 'base64').toString('utf8'));
+  if (env.keyId !== keyInfo.keyId) {
+    throw new Error(`密钥不匹配（文件 ${env.keyId} / 本地 ${keyInfo.keyId}）`);
+  }
+  const encU32 = (n) => { const b = Buffer.allocUnsafe(4); b.writeUInt32BE(n); return b; };
+  const encStr = (s) => { const b = Buffer.from(s, 'utf8'); return Buffer.concat([encU32(b.length), b]); };
+  const aad = Buffer.concat([
+    WB_AAD_PREFIX, Buffer.from([1]),
+    encStr(WB_FRAMING_TAG.field), encStr('sym-v1'),
+    encU32(env.suite), encStr(env.keyId),
+    Buffer.from([WB_FRAMING_BYTE.field]), Buffer.from([0]), Buffer.from([0]),
+  ]);
+  const d = crypto.createDecipheriv('aes-256-gcm', keyInfo.key, Buffer.from(env.nonce, 'base64'), { authTagLength: 16 });
+  d.setAAD(aad);
+  d.setAuthTag(Buffer.from(env.authTag, 'base64'));
+  return Buffer.concat([d.update(Buffer.from(env.ciphertext, 'base64')), d.final()]);
+}
+
 async function checkinWorkbuddy() {
   const sessionFile = path.join(LOCALAPPDATA, 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info');
   const session = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
   const rawToken = session?.auth?.accessToken;
   const uid = session?.account?.uid;
 
-  // WorkBuddy 5.x 起将登录凭据以静态加密方式落盘（形如 {$wbEncrypted:1, envelope:"..."}）。
-  // 解密密钥由客户端 native 模块（workbuddyStorage）托管，且加密策略在构建期被固定为
-  // fields，环境变量无法关闭，因此外部脚本拿不到明文令牌，只能由客户端自身签到。
+  let token = rawToken;
   if (rawToken && typeof rawToken === 'object' && rawToken.$wbEncrypted) {
-    throw new Error('WorkBuddy 客户端已启用凭据加密（5.x 起），外部脚本无法读取登录态，请在客户端内手动签到');
+    const secret = loadWorkbuddySecret();
+    if (!secret) {
+      throw new Error('WorkBuddy 凭据已加密，请先运行一次 extract-workbuddy-key.ps1 提取本机密钥');
+    }
+    try {
+      token = decryptWorkbuddyField(rawToken, deriveWorkbuddyKey(secret)).toString('utf8');
+    } catch (e) {
+      throw new Error(`WorkBuddy 凭据解密失败（${e.message}），请重新运行 extract-workbuddy-key.ps1`);
+    }
   }
 
-  const token = rawToken;
   if (!token || !uid) throw new Error('会话文件中缺少 accessToken/uid，请先在 WorkBuddy 客户端登录');
 
   const base = 'https://copilot.tencent.com';
@@ -246,7 +291,7 @@ async function checkinWorkbuddy() {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
     'X-User-Id': uid,
-    'User-Agent': 'WorkBuddy/5.3.13',
+    'User-Agent': 'WorkBuddy/5.12.3',
   };
 
   const status = await httpJson(`${base}/v2/billing/meter/checkin-activity-status`, { method: 'POST', headers, body: {} });

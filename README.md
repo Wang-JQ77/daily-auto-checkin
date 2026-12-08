@@ -4,13 +4,15 @@ Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / Trae Work CN** �
 
 一次安装，之后无需任何手动操作——每天开机（或定时）自动完成签到领积分。
 
-> **已知限制**：WorkBuddy 5.x 起把登录凭据以「静态加密」形式落盘（`$wbEncrypted` + envelope），
-> 解密密钥由客户端 native 模块托管、加密策略在构建期固定为 `fields`（环境变量无法关闭），
-> 外部脚本无法读取其令牌，**需在 WorkBuddy 客户端内手动签到**。另两款可全自动。
+> **WorkBuddy 说明**：WorkBuddy 5.x 起把登录凭据以「静态加密」形式落盘（`$wbEncrypted` + envelope，
+> AES-256-GCM）。脚本已完整还原其解密流程：密钥由 `secret → SHA256` 派生，而 secret 由客户端
+> native 模块托管、不落盘但长期稳定。首次使用需运行一次 `extract-workbuddy-key.ps1` 从客户端
+> 进程内存提取并缓存该密钥，之后即可全自动离线解密。
 
 ## 功能特性
 
-- **多平台自动签到**：WPS 灵犀(Lingxi)、TRAE SOLO CN（Trae Work CN），WorkBuddy 支持状态探测
+- **三平台自动签到**：WPS 灵犀(Lingxi)、WorkBuddy、TRAE SOLO CN（Trae Work CN）
+- **WorkBuddy 凭据解密**：还原客户端 at-rest 加密算法，从内存提取一次密钥即可长期解密
 - **开机自动执行**：注册 Windows 计划任务，登录后 30 秒自动签到 + 每日定时双保险，错过时间点自动补签
 - **Trae 令牌自动续期**：令牌临近过期时自动调用官方续期接口，无需每周打开客户端保活
 - **零依赖**：纯 Node.js 内置模块，无任何第三方 npm 包
@@ -32,7 +34,7 @@ Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / Trae Work CN** �
 |------|---------|---------|
 | [WPS 灵犀 Lingxi](https://lingxi.wps.cn/) | 每日 +100 智点 | ✅ |
 | TRAE SOLO CN | 每日 +100 积分 | ✅ |
-| WorkBuddy（腾讯） | 每日 +100 积分 | ❌ 需客户端内手动签到 |
+| WorkBuddy（腾讯） | 每日 +100 积分 | ✅ 需先提取一次密钥 |
 
 ## 快速开始
 
@@ -52,6 +54,24 @@ cd daily-auto-checkin
 > `powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -RunNow`
 
 也可在 [Release 页面](https://github.com/Wang-JQ77/daily-auto-checkin/releases) 下载 ZIP 解压后运行，无需 git。
+
+### WorkBuddy 首次使用：提取一次密钥
+
+WorkBuddy 5.x 的凭据密钥由客户端进程托管，不落盘。脚本需要该密钥才能解密登录令牌，
+因此**首次使用（以及更换 WorkBuddy 账号/重装客户端后）需运行一次**：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\extract-workbuddy-key.ps1
+```
+
+该脚本会：
+1. 读取 WorkBuddy 会话文件，取得本机 `keyId`
+2. 若 WorkBuddy 未运行则自动启动并等待加载
+3. 扫描客户端进程内存，用 `SHA256(SHA256(候选值))` 前 16 位与 `keyId` 比对，定位密钥
+4. 校验通过后写入 `~\.daily-checkin\workbuddy-secret.txt`
+
+密钥在本机长期稳定（客户端 keyblob 不轮换），提取一次即可长期离线解密。
+若失败，检查 WorkBuddy 是否已登录，重试即可；`-NoStart` 参数可跳过自动启动（要求客户端已在运行）。
 
 ## 手动运行
 
@@ -86,14 +106,18 @@ node daily-checkin.js                     # 守护模式：常驻后台每天自
 |------|---------|
 | WPS 灵犀 | 客户端本地凭据文件（AES 加密 cookie） |
 | Trae Work CN | `%APPDATA%\TRAE SOLO CN` storage.json（AES 加密凭据） |
-| WorkBuddy | `%LOCALAPPDATA%\CodeBuddyExtension` 会话文件（5.x 起加密，仅能探测） |
+| WorkBuddy | `%LOCALAPPDATA%\CodeBuddyExtension` 会话文件（5.x AES-256-GCM 加密，已还原解密） |
 
 **Trae 令牌自动续期**：Trae 的访问令牌约 8 天过期。脚本在令牌剩余不足 24 小时时，使用客户端设备密钥对（P-256 签名）调用官方 `ExchangeToken` 接口自动续期，并把新令牌按原加密格式写回 storage.json——客户端与脚本共用同一份凭据。续期前会自动备份原文件到 `~\.daily-checkin\backups\`。
 
 ## 常见问题
 
-**Q: 提示「WorkBuddy 客户端已启用凭据加密」？**
-这是 WorkBuddy 5.x 的安全策略，登录令牌以 native 密钥保护的密文落盘，外部程序无法解密。属已知限制，请在 WorkBuddy 客户端内手动签到。
+**Q: 提示「WorkBuddy 凭据已加密，请先运行一次 extract-workbuddy-key.ps1 提取本机密钥」？**
+说明还没提取过本机密钥。按[快速开始](#workbuddy-首次使用提取一次密钥)运行一次提取脚本即可。
+
+**Q: 提示「WorkBuddy 凭据解密失败」？**
+通常是密钥与凭据不匹配——更换过 WorkBuddy 账号、重装过客户端，或客户端升级轮换了密钥。
+重新运行 `extract-workbuddy-key.ps1` 覆盖旧密钥即可；仍失败请确认 WorkBuddy 客户端处于已登录状态。
 
 **Q: 提示「命中风控 9074」？**
 Trae 服务端的设备指纹校验未通过，重启一次 TRAE 客户端即可恢复，脚本次日也会自动重试。
