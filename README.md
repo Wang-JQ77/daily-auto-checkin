@@ -1,18 +1,22 @@
 # daily-auto-checkin
 
-> Windows 每日自动签到：**杜搭子(DuMate) / WorkBuddy / Trae Work CN** 三合一，开机即自动领取每日积分。
+> Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / Trae Work CN** 三合一，开机即自动领取每日积分。
 
-一次安装，之后无需任何手动操作——每天开机（或定时）自动完成三款产品的签到领积分。
+一次安装，之后无需任何手动操作——每天开机（或定时）自动完成签到领积分。
 
 ## ✨ 功能特性
 
-- **三平台自动签到**：杜搭子(DuMate)、WorkBuddy、TRAE SOLO CN（Trae Work CN）
+- **三平台自动签到**：WPS 灵犀(Lingxi)、WorkBuddy、TRAE SOLO CN（Trae Work CN）
 - **开机自动执行**：注册 Windows 计划任务，登录后 30 秒自动签到 + 每日定时双保险，错过时间点自动补签
 - **Trae 令牌自动续期**：令牌临近过期时自动调用官方续期接口，**无需每周打开客户端保活**
 - **零依赖**：纯 Node.js 内置模块，无任何第三方 npm 包
 - **凭据不出本机**：所有登录凭据从各客户端本地存储实时读取，脚本不保存、不上传任何令牌
 - **幂等安全**：已签到自动跳过，重复运行不会重复领取；产品间互不影响
 - **防重入锁 + 有界重试**：应对频控与瞬时失败，失败记录写入 `critical.log` 便于排查
+
+> ⚠️ **WorkBuddy 限制**：WorkBuddy 5.x 起把登录凭据以「静态加密」形式落盘（`$wbEncrypted` + envelope），
+> 解密密钥由客户端 native 模块托管、加密策略在构建期固定为 `fields`（环境变量无法关闭），
+> 因此外部脚本无法读取其令牌，**需在 WorkBuddy 客户端内手动签到**。其余两款可全自动。
 
 ## 📋 前置要求
 
@@ -24,11 +28,11 @@
 
 支持的产品（登录方式均为账号登录，客户端会自动刷新令牌）：
 
-| 产品 | 签到奖励 |
-|------|---------|
-| [杜搭子 DuMate](https://yumenzhushou.baidu.com/) | 每日 +500 积分 |
-| WorkBuddy（腾讯） | 每日 +100 积分 |
-| TRAE SOLO CN | 每日 +200 积分 |
+| 产品 | 签到奖励 | 自动签到 |
+|------|---------|---------|
+| [WPS 灵犀 Lingxi](https://lingxi.wps.cn/) | 每日 +100 智点 | ✅ |
+| WorkBuddy（腾讯） | 每日 +100 积分 | ❌ 需客户端内手动签到 |
+| TRAE SOLO CN | 每日 +100 积分 | ✅ |
 
 ## 🚀 快速开始
 
@@ -80,8 +84,8 @@ node daily-checkin.js                     # 守护模式：常驻后台每天自
 
 | 产品 | 凭据来源 | 签到接口 |
 |------|---------|---------|
-| 杜搭子 | `%APPDATA%\qianfan-desktop-app`（AES-256-GCM 加密 cookie） | `console.bce.baidu.com` loginBonus |
-| WorkBuddy | `%LOCALAPPDATA%\CodeBuddyExtension` 会话文件 | `copilot.tencent.com` daily-checkin |
+| WPS 灵犀 | 客户端本地凭据文件（AES 加密 cookie） | 灵犀签到接口 |
+| WorkBuddy | `%LOCALAPPDATA%\CodeBuddyExtension` 会话文件（5.x 起加密，仅能探测） | `copilot.tencent.com` daily-checkin |
 | Trae Work CN | `%APPDATA%\TRAE SOLO CN` storage.json（AES 加密凭据） | `api.trae.cn` checkin_credits |
 
 **Trae 令牌自动续期**：Trae 的访问令牌约 8 天过期。脚本在令牌剩余不足 24 小时时，使用客户端设备密钥对（P-256 签名）调用官方 `ExchangeToken` 接口自动续期，并把新令牌按原加密格式写回 storage.json——客户端与脚本共用同一份凭据。续期前会自动备份原文件到 `~\.daily-checkin\backups\`。
@@ -108,8 +112,11 @@ node daily-checkin.js                     # 守护模式：常驻后台每天自
 **Q: 提示「命中风控 9074」？**
 Trae 服务端的设备指纹校验未通过，多为客户端设备注册信息变化。重启一次 TRAE 客户端即可恢复，脚本次日也会自动重试。
 
+**Q: 提示「WorkBuddy 客户端已启用凭据加密」？**
+这是 WorkBuddy 5.x 的服务端安全策略，登录令牌以 native 密钥保护的密文落盘，外部脚本无法解密。属于已知限制，请在 WorkBuddy 客户端内手动签到。
+
 **Q: 提示「凭证已过期，请重新登录」？**
-长时间（杜搭子约 1 年 / WorkBuddy 约 2 个月 / Trae 的 refresh token 约 30 天）未打开对应客户端，登录态已失效。打开客户端重新登录一次即可恢复。
+长时间未打开对应客户端，登录态已失效。打开客户端重新登录一次即可恢复。
 
 **Q: 某个产品签到失败会影响其他产品吗？**
 不会。三个产品相互独立，单个失败只记录日志，不影响其余产品。

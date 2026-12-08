@@ -1,17 +1,24 @@
 /**
- * 每日自动签到脚本（增强版）：杜搭子(DuMate) / WorkBuddy / Trae Work CN
+ * 每日自动签到脚本（增强版）：WorkBuddy / Trae Work CN / WPS 灵犀
  *
  * 凭据全部从各应用本地存储实时读取（应用自身负责刷新令牌），脚本不落盘任何令牌。
  *
  * 用法:
- *   node daily-checkin.js [--once] [--dry-run] [--only=trae|dumate|workbuddy]
+ *   node daily-checkin.js [--once] [--dry-run] [--only=trae|workbuddy|lingxi]
  *   默认进入守护循环，每天自动签到；--once 只执行一轮立即退出。
  *
  * 特性:
- *   - 内置每日自动运行（常驻守护，默认每天 09:30，可用环境变量 CHECKIN_TIME=HH:MM 覆盖）
- *   - 幂等保护（已在检查查询层兜底"今日已签到"）
+ *   - 内置每日自动运行（常驻守护，默认每天 10:30，可用环境变量 CHECKIN_TIME=HH:MM 覆盖）
+ *   - 幂等保护（已在检查查询层兑底"今日已签到"）
  *   - 防重入锁（lock 目录，避免多实例同时领取）
+ *   - 网络就绪探测 + 失败自动重试（扛过开机时网络未就绪 / 瞬时抖动）
  *   - 合并关键日志落盘 ~/.daily-checkin/logs/ 与 CRITICAL 持久文件
+ *
+ * 各产品凭据来源:
+ *   - WorkBuddy   %LOCALAPPDATA%\CodeBuddyExtension\...\workbuddy-desktop.info
+ *   - Trae        %APPDATA%\TRAE SOLO CN\...\storage.json（AES 加密 blob，自动续期）
+ *   - WPS 灵犀    %APPDATA%\WPS 灵犀\Partitions\lingxi-business-v2-*\Network\Cookies
+ *                 （Chromium v10 加密：Local State 的 DPAPI 主密钥 + AES-256-GCM，需 node:sqlite）
  */
 'use strict';
 const fs = require('fs');
@@ -28,9 +35,9 @@ const APPDATA = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
 
 // 每日自动签到时间点（HH:MM，24 小时制），可由环境变量覆盖
-const CHECKIN_TIME = (process.env.CHECKIN_TIME || '09:30').trim();
+const CHECKIN_TIME = (process.env.CHECKIN_TIME || '10:30').trim();
 // 多签到时间点：逗号分隔的 HH:MM 列表，可用 CHECKIN_TIMES 环境变量配置，
-// 例如 "00:05,09:30,18:00"（适合想在多个时段补签的场景）。默认仅 09:30 一次。
+// 例如 "00:05,10:30,18:00"（适合想在多个时段补签的场景）。默认仅 10:30 一次。
 const CHECKIN_TIMES = (process.env.CHECKIN_TIMES || CHECKIN_TIME)
   .split(',')
   .map((t) => t.trim())
@@ -145,12 +152,52 @@ async function httpJson(url, { method = 'GET', headers = {}, body, timeoutMs = 3
     let data = null;
     try { data = JSON.parse(text); } catch { /* 非 JSON 响应 */ }
     return { status: res.status, headers: res.headers, data, text };
+  } catch (err) {
+    // fetch 失败的真实原因藏在 error.cause 链里（DNS/连接重置/TLS 等），逐层展开便于日志排查；
+    // 统一包装为带 .network 标记的错误，供上层判断是否值得自动重试。
+    if (err.name === 'AbortError') {
+      const e = new Error(`请求超时(${timeoutMs}ms): ${url}`);
+      e.network = true;
+      throw e;
+    }
+    const parts = [];
+    const seen = new Set();
+    let e = err;
+    while (e && !seen.has(e)) {
+      seen.add(e);
+      const bit = e.code || e.message || e.name || '';
+      if (bit && !parts.includes(bit)) parts.push(bit);
+      e = e.cause;
+    }
+    const wrapped = new Error(`网络请求失败: ${parts.join(' -> ')}`);
+    wrapped.network = true;
+    throw wrapped;
   } finally {
     clearTimeout(timer);
   }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 网络就绪探测：计划任务常在开机/登录后立即触发，此时网络栈（DNS/网卡/代理）可能尚未就绪，
+// 直接发起签到会整片 fetch failed。探测稳定端点，失败则等待重试，最多等 waitSec 秒。
+async function waitForNetwork(waitSec = 180) {
+  const deadline = Date.now() + waitSec * 1000;
+  while (Date.now() < deadline) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const res = await fetch('https://www.baidu.com', { method: 'GET', signal: ctrl.signal });
+        if (res.status < 500) return true;
+      } finally {
+        clearTimeout(t);
+      }
+    } catch { /* 网络未就绪，继续等 */ }
+    await sleep(15000);
+  }
+  return false;
+}
 
 // 毫秒到 HH 时间文本（用于日志展示）
 function hhmmOf(ms) {
@@ -180,8 +227,17 @@ function msUntilNextCheckin(timeList) {
 async function checkinWorkbuddy() {
   const sessionFile = path.join(LOCALAPPDATA, 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info');
   const session = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
-  const token = session?.auth?.accessToken;
+  const rawToken = session?.auth?.accessToken;
   const uid = session?.account?.uid;
+
+  // WorkBuddy 5.x 起将登录凭据以静态加密方式落盘（形如 {$wbEncrypted:1, envelope:"..."}）。
+  // 解密密钥由客户端 native 模块（workbuddyStorage）托管，且加密策略在构建期被固定为
+  // fields，环境变量无法关闭，因此外部脚本拿不到明文令牌，只能由客户端自身签到。
+  if (rawToken && typeof rawToken === 'object' && rawToken.$wbEncrypted) {
+    throw new Error('WorkBuddy 客户端已启用凭据加密（5.x 起），外部脚本无法读取登录态，请在客户端内手动签到');
+  }
+
+  const token = rawToken;
   if (!token || !uid) throw new Error('会话文件中缺少 accessToken/uid，请先在 WorkBuddy 客户端登录');
 
   const base = 'https://copilot.tencent.com';
@@ -218,91 +274,6 @@ async function checkinWorkbuddy() {
     return `今日已签到（连续 ${st.streak_days ?? '?'} 天），无需重复领取`;
   }
   throw new Error(`签到失败: HTTP ${claim.status}, code=${claim.data?.code}, msg=${claim.data?.msg}`);
-}
-
-// ---------------- 杜搭子 (DuMate) ----------------
-function dumateDecryptCookies() {
-  const dir = path.join(APPDATA, 'qianfan-desktop-app');
-  const auth = JSON.parse(fs.readFileSync(path.join(dir, 'auth.json'), 'utf8'));
-  const key = fs.readFileSync(path.join(dir, '.cookie-key'));
-  const buf = Buffer.from(auth.cookies, 'base64');
-  const iv = buf.subarray(0, 12);
-  const tag = buf.subarray(12, 28);
-  const cipher = buf.subarray(28);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  const plain = Buffer.concat([decipher.update(cipher), decipher.final()]).toString('utf8');
-  return JSON.parse(plain);
-}
-
-function dumateBuildCookieHeader(cookies, targetHost) {
-  const now = Date.now() / 1000;
-  const hostname = targetHost.replace(/^https?:\/\//, '').split('/')[0];
-  const matchesDomain = (domainStr) => {
-    if (!domainStr) return true;
-    const d = domainStr.startsWith('.') ? domainStr.slice(1) : domainStr;
-    return hostname === d || hostname.endsWith('.' + d);
-  };
-  const unquote = (v) => v.replace(/^["']+|["']+$/g, '');
-  const live = cookies.filter((c) => !(c.expirationDate && c.expirationDate < now));
-  const matched = live.filter((c) => matchesDomain(c.domain));
-  const cookie = matched
-    .map((c) => {
-      let val = unquote(c.value);
-      // 与客户端一致：值含特殊字符时用引号包裹
-      if (/[:|;=\s]/.test(val)) val = `"${val}"`;
-      return `${c.name}=${val}`;
-    })
-    .join('; ');
-  // 与客户端一致：csrftoken 取 bce-user-info cookie 的值（去引号），而非名为 csrftoken 的 cookie
-  const bceUserInfo = matched.find((c) => c.name === 'bce-user-info');
-  const csrftoken = bceUserInfo ? unquote(bceUserInfo.value) : '';
-  return { cookie, csrftoken };
-}
-
-async function checkinDumate() {
-  const cookies = dumateDecryptCookies();
-  const { cookie, csrftoken } = dumateBuildCookieHeader(cookies, 'console.bce.baidu.com');
-  if (!cookie) throw new Error('未找到 console.bce.baidu.com 的登录 Cookie，请先在杜搭子客户端登录');
-
-  const base = 'https://console.bce.baidu.com';
-  const headers = {
-    'Content-Type': 'application/json',
-    'X-Requested-With': 'XMLHttpRequest',
-    Origin: base,
-    Referer: base + '/',
-    Cookie: cookie,
-    ...(csrftoken ? { csrftoken } : {}),
-  };
-
-  const info = await httpJson(`${base}/api/dumate/points/loginBonusInfo`, { method: 'GET', headers });
-  if (info.status !== 200 || info.data?.code !== 0) {
-    if (info.status === 302 || info.status === 401 || info.data?.code === 401) {
-      throw new Error('杜搭子登录态已失效，请打开杜搭子客户端重新登录');
-    }
-    throw new Error(`查询签到状态失败: HTTP ${info.status}, code=${info.data?.code}, msg=${info.data?.message}`);
-  }
-  const bonus = info.data.result || {};
-  if (bonus.hasIssued) {
-    return `今日已签到（累计 ${bonus.totalTimes ?? '?'} 天 / ${bonus.totalPoints ?? '?'} 积分），无需重复领取`;
-  }
-  if (DRY_RUN) return '尚未签到（dry-run，跳过领取）';
-
-  const claim = await httpJson(`${base}/api/dumate/points/loginBonus`, { method: 'POST', headers, body: {} });
-  const data = claim.data ?? {};
-  // 兼容不同返回结构：有些接口用 code=0 / errno=0，有些直接返回 result/points
-  const ok =
-    claim.status === 200 &&
-    ((typeof data.code === 'number' && data.code === 0) ||
-      (typeof data.errno === 'number' && data.errno === 0) ||
-      (data.result && !data.result.error) ||
-      typeof data.points === 'number');
-  if (ok) {
-    return '签到成功，积分 +500';
-  }
-  const rawMsg = data.message ?? data.msg ?? data.error ?? data;
-  const msg = typeof rawMsg === 'string' ? rawMsg : JSON.stringify(rawMsg);
-  throw new Error(`签到失败: HTTP ${claim.status}, code=${data.code}, errno=${data.errno}, msg=${msg}`);
 }
 
 // ---------------- Trae Work CN ----------------
@@ -619,11 +590,180 @@ async function checkinTrae() {
   return credits !== '?' ? `签到成功，积分 +${credits}` : '签到成功';
 }
 
+// ---------------- WPS 灵犀（lingxi.wps.cn） ----------------
+// 凭据: 灵犀客户端业务分区的 Chromium Cookies（v10 加密），签到 API 靠 .wps.cn 域 cookie（wps_sid 等）鉴权。
+// 解密: Local State 的 os_crypt.encrypted_key（base64("DPAPI"+blob)）→ PowerShell DPAPI 解出 32 字节 AES 主密钥
+//       → 每个 cookie 值 = "v10" + nonce(12) + AES-256-GCM 密文 + tag(16)，明文前 32 字节为域哈希前缀需剥离。
+// 签到: GET /api/public/v1/tasks 找 task_key=daily_check_in → status=claimed 视为已签，否则 POST /tasks/daily_check_in/claim。
+// 注意: 灵犀客户端运行时 Cookies/Local State 文件被锁，需先退出客户端；wps_sid 有效期仅 3 天，长期不登客户端会过期。
+
+const LINGXI_ROAMING = path.join(APPDATA, 'WPS 灵犀');
+
+function dpapiUnprotectB64(b64) {
+  const raw = Buffer.from(b64, 'base64');
+  if (raw.subarray(0, 5).toString('ascii') !== 'DPAPI') throw new Error('Local State encrypted_key 前缀异常');
+  const blobB64 = raw.subarray(5).toString('base64');
+  // Node 无原生 DPAPI，借 PowerShell 单行调用（同用户会话下可解）
+  const ps = `Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String('${blobB64}'), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))`;
+  const out = require('child_process').execSync(
+    `powershell -NoProfile -NonInteractive -Command "${ps.replace(/"/g, '\\"')}"`,
+    { encoding: 'utf8', timeout: 20000 }
+  );
+  return Buffer.from(out.trim(), 'base64');
+}
+
+function decryptChromiumCookieValue(enc, key) {
+  if (!enc || enc.length === 0) return '';
+  if (!enc.toString('latin1').startsWith('v10')) return enc.toString('utf8'); // 明文
+  const buf = Buffer.from(enc);
+  const d = crypto.createDecipheriv('aes-256-gcm', key, buf.subarray(3, 15));
+  d.setAuthTag(buf.subarray(buf.length - 16));
+  let plain = Buffer.concat([d.update(buf.subarray(15, buf.length - 16)), d.final()]);
+  if (plain.length > 32) plain = plain.subarray(32); // Chrome M110+ 域哈希前缀
+  return plain.toString('utf8');
+}
+
+function lingxiCookiesPath() {
+  const partDir = fs.readdirSync(path.join(LINGXI_ROAMING, 'Partitions'))
+    .find((d) => d.startsWith('lingxi-business-v2'));
+  if (!partDir) throw new Error('未找到灵犀业务分区目录，请先登录灵犀客户端');
+  return path.join(LINGXI_ROAMING, 'Partitions', partDir, 'Network', 'Cookies');
+}
+
+// 灵犀客户端运行时会以排他锁持有 Cookies 文件，试探性打开即可判断是否可读
+function isLingxiCookieLocked() {
+  try {
+    const fd = fs.openSync(lingxiCookiesPath(), 'r');
+    fs.closeSync(fd);
+    return false;
+  } catch (err) {
+    return /EBUSY|resource busy|locked|被占用/i.test(err.message || String(err));
+  }
+}
+
+const LINGXI_EXE = 'D:\\lingxi\\lingxi-desktop\\WPS 灵犀.exe';
+
+function stopLingxiClient() {
+  const { execSync } = require('child_process');
+  try { execSync('taskkill /IM "WPS 灵犀.exe" /T', { timeout: 15000, stdio: 'ignore' }); } catch {}
+  for (let i = 0; i < 20 && isLingxiCookieLocked(); i++) await0(500);
+  if (isLingxiCookieLocked()) {
+    try { execSync('taskkill /IM "WPS 灵犀.exe" /T /F', { timeout: 15000, stdio: 'ignore' }); } catch {}
+    try { execSync('taskkill /IM "lingxi.exe" /T /F', { timeout: 15000, stdio: 'ignore' }); } catch {}
+    for (let i = 0; i < 10 && isLingxiCookieLocked(); i++) await0(500);
+  }
+}
+
+// 同步等待（供 execSync 型工具函数内部使用，避免引入额外依赖）
+function await0(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function startLingxiClient() {
+  try {
+    if (!fs.existsSync(LINGXI_EXE)) return;
+    const { spawn } = require('child_process');
+    const child = spawn(LINGXI_EXE, [], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } catch {}
+}
+
+function readLingxiCookies() {
+  const { DatabaseSync } = require('node:sqlite');
+  const localState = JSON.parse(fs.readFileSync(path.join(LINGXI_ROAMING, 'Local State'), 'utf8'));
+  const key = dpapiUnprotectB64(localState.os_crypt.encrypted_key);
+  const dbPath = lingxiCookiesPath();
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch (err) {
+    throw new Error(`Cookies 数据库被占用（灵犀客户端可能正在运行，请先退出灵犀）: ${err.message}`);
+  }
+  try {
+    const stmt = db.prepare('SELECT host_key, name, hex(encrypted_value) AS hx FROM cookies');
+    stmt.setReadBigInts(true);
+    const cookies = [];
+    for (const r of stmt.all()) {
+      // 灵犀 API 在 lingxi.wps.cn，鉴权 cookie 在 .wps.cn 域，按域过滤
+      if (!/\.wps\.cn$/.test(r.host_key)) continue;
+      const val = decryptChromiumCookieValue(Buffer.from(r.hx, 'hex'), key);
+      if (val) cookies.push(`${r.name}=${val}`);
+    }
+    if (!cookies.some((c) => c.startsWith('wps_sid='))) {
+      throw new Error('灵犀登录态（wps_sid）缺失或已过期，请打开灵犀客户端重新登录');
+    }
+    return cookies;
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
+async function checkinLingxi() {
+  // 灵犀客户端运行时会排他锁定凭据文件：自动短暂退出灵犀（签到后立即重启）
+  let clientRestarted = false;
+  if (isLingxiCookieLocked()) {
+    log(['灵犀客户端正在运行并锁定凭据文件，将短暂退出灵犀（签到后自动重启）']);
+    stopLingxiClient();
+    if (isLingxiCookieLocked()) {
+      throw new Error('尝试退出灵犀后凭据文件仍被锁定，本次跳过（不影响其他产品）');
+    }
+    clientRestarted = true;
+  }
+  try {
+    return await checkinLingxiInner();
+  } finally {
+    if (clientRestarted) {
+      startLingxiClient();
+      log(['灵犀客户端已自动重新启动']);
+    }
+  }
+}
+
+async function checkinLingxiInner() {
+  const cookieHeader = readLingxiCookies().join('; ');
+  const base = 'https://lingxi.wps.cn';
+  const headers = {
+    Accept: 'application/json',
+    Cookie: cookieHeader,
+    Referer: 'https://lingxi.wps.cn/',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  };
+
+  // 幂等：查任务列表中 daily_check_in 状态
+  const st = await httpJson(`${base}/api/public/v1/tasks`, { headers });
+  if (st.status === 401 || st.status === 403) throw new Error('灵犀登录态已失效，请打开灵犀客户端重新登录');
+  const tasks = st.data?.data?.tasks || [];
+  const daily = tasks.find((t) => t.task_key === 'daily_check_in');
+  if (!daily) throw new Error('任务列表中未找到 daily_check_in，接口可能已变更');
+  const creditsOf = async () => {
+    try {
+      const bal = await httpJson(`${base}/api/public/v1/credits/balance`, { headers });
+      const v = bal.data?.data?.balance ?? bal.data?.data?.credits;
+      return v !== undefined && v !== null ? `（当前智点 ${v}）` : '';
+    } catch { return ''; }
+  };
+  if (daily.status === 'claimed') {
+    const days = daily.extra?.consecutive_days ?? daily.extra?.today_day;
+    return `今日已签到${days ? `（连签 ${days} 天）` : ''}${await creditsOf()}，无需重复领取`;
+  }
+  if (DRY_RUN) return '尚未签到（dry-run，跳过领取）';
+
+  const claim = await httpJson(`${base}/api/public/v1/tasks/daily_check_in/claim`, { method: 'POST', headers });
+  const rd = claim.data || {};
+  if (rd.result === 'ok' || rd.v7code === 0) {
+    const reward = rd.data?.reward_amount ?? daily.reward_amount;
+    return `签到成功${reward ? `，智点 +${reward}` : ''}${await creditsOf()}`;
+  }
+  const msg = rd.message || rd.msg || '';
+  if (/已签|已领取|重复/.test(msg)) return `今日已签到${await creditsOf()}，无需重复领取`;
+  throw new Error(`签到失败: HTTP ${claim.status}, code=${rd.code ?? rd.v7code ?? '?'}, msg=${msg}`);
+}
+
 // ---------------- 签到编排 ----------------
 const TASKS = [
-  ['杜搭子(DuMate)', checkinDumate],
   ['WorkBuddy', checkinWorkbuddy],
   ['Trae Work CN', checkinTrae],
+  ['Lingxi 灵犀', checkinLingxi],
 ];
 
 function parseOnly() {
@@ -645,6 +785,33 @@ function filterTasks() {
   return filtered;
 }
 
+// 网络类错误识别：瞬时抖动（DNS/连接重置/超时/代理/TLS）值得自动重试；凭证/业务类错误不重试
+function isNetworkError(msg) {
+  return /网络请求失败|请求超时|fetch failed|ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|SOCKET|socket hang up|CERT_|TLS/i.test(msg);
+}
+
+// 单产品签到：网络类失败按递增间隔自动重试（15s → 60s → 180s），扛过开机/网络抖动；
+// 凭证失效/频控/业务错误不重试，直接返回失败结果（幂等，次日任务会自动再试）
+async function runTaskWithRetry(name, fn) {
+  const retryDelaysSec = [15, 60, 180];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelaysSec.length; attempt++) {
+    try {
+      // 每次尝试（含重试）之间加随机 2~8 秒间隔，避免整齐划一的请求特征
+      await sleep(2000 + Math.floor(Math.random() * 6000));
+      const msg = await withLock(name, fn);
+      return { name, ok: true, msg };
+    } catch (err) {
+      lastErr = err;
+      const msg = err.message || String(err);
+      if (!isNetworkError(msg) || attempt >= retryDelaysSec.length) break;
+      log([`[重试] ${name}: ${msg}，${retryDelaysSec[attempt]} 秒后第 ${attempt + 1} 次重试`]);
+      await sleep(retryDelaysSec[attempt] * 1000);
+    }
+  }
+  return { name, ok: false, msg: lastErr ? (lastErr.message || String(lastErr)) : '未知错误' };
+}
+
 // 执行一轮签到，返回结果数组
 async function runRound() {
   const tasks = filterTasks();
@@ -654,18 +821,11 @@ async function runRound() {
   }
   const results = [];
   for (const [name, fn] of tasks) {
-    try {
-      // 每个产品之间加随机 2~8 秒间隔，避免整齐划一的请求特征
-      await sleep(2000 + Math.floor(Math.random() * 6000));
-      const msg = await withLock(name, fn);
-      results.push({ name, ok: true, msg });
-    } catch (err) {
-      const msg = err.message || String(err);
-      results.push({ name, ok: false, msg });
-      // 凭证失效/登录态失效/频控均可间歇发生，写入 CRITICAL 以便人工关注
-      if (/(过期|失效|频控|重新登录|强制退出|未登录)/.test(msg)) {
-        logCritical(name, msg);
-      }
+    const r = await runTaskWithRetry(name, fn);
+    results.push(r);
+    // 凭证失效/登录态失效/频控均可间歇发生，写入 CRITICAL 以便人工关注
+    if (!r.ok && /(过期|失效|频控|重新登录|强制退出|未登录)/.test(r.msg)) {
+      logCritical(name, r.msg);
     }
   }
   return results;
@@ -729,6 +889,15 @@ async function onceRound() {
 (async () => {
   ensureDirs();
   try {
+    // 开机/登录触发的计划任务常遇网络未就绪：先等网络就绪（最多 3 分钟）
+    if (!(await waitForNetwork(180))) {
+      const msg = '等待 180 秒后网络仍未就绪';
+      if (ONCE) {
+        log([msg + '，本轮退出（下次触发/补跑会自动重试）']);
+        process.exit(1);
+      }
+      log([msg + '，继续执行（由失败重试逻辑兜底）']);
+    }
     if (LOOP) {
       await daemonLoop();
     } else {
