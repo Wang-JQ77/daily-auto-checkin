@@ -1,6 +1,6 @@
 # daily-auto-checkin
 
-Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / Trae Work CN** 三合一，开机即自动领取每日积分。
+Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / TeleAgent / Trae Work CN** 四合一，开机即自动领取每日积分。
 
 一次安装，之后无需任何手动操作——每天开机（或定时）自动完成签到领积分。
 
@@ -11,7 +11,7 @@ Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / Trae Work CN** �
 
 ## 功能特性
 
-- **三平台自动签到**：WPS 灵犀(Lingxi)、WorkBuddy、TRAE SOLO CN（Trae Work CN）
+- **四平台自动签到**：WPS 灵犀(Lingxi)、WorkBuddy、TeleAgent（中国电信星辰智能体）、TRAE SOLO CN（Trae Work CN）
 - **WorkBuddy 凭据解密**：还原客户端 at-rest 加密算法，从内存提取一次密钥即可长期解密
 - **开机自动执行**：注册 Windows 计划任务，登录后 30 秒自动签到 + 每日定时双保险，错过时间点自动补签
 - **Trae 令牌自动续期**：令牌临近过期时自动调用官方续期接口，无需每周打开客户端保活
@@ -35,6 +35,7 @@ Windows 每日自动签到：**WPS 灵犀(Lingxi) / WorkBuddy / Trae Work CN** �
 | [WPS 灵犀 Lingxi](https://lingxi.wps.cn/) | 每日 +100 智点 | ✅ |
 | TRAE SOLO CN | 每日 +100 积分 | ✅ |
 | WorkBuddy（腾讯） | 每日 +100 积分 | ✅ 需先提取一次密钥 |
+| TeleAgent（中国电信） | 每日 +100 积分 | ✅ |
 
 ## 快速开始
 
@@ -88,7 +89,7 @@ node daily-checkin.js                     # 守护模式：常驻后台每天自
 |------|------|
 | `--once` | 单次执行一轮后退出（计划任务使用此模式） |
 | `--dry-run` | 只查询签到状态，不实际领取 |
-| `--only=<name>` | 只处理名称匹配的产品：`trae` / `lingxi` / `workbuddy` |
+| `--only=<name>` | 只处理名称匹配的产品：`trae` / `lingxi` / `workbuddy` / `teleagent` |
 
 ### 环境变量
 
@@ -107,6 +108,7 @@ node daily-checkin.js                     # 守护模式：常驻后台每天自
 | WPS 灵犀 | 客户端本地凭据文件（AES 加密 cookie） |
 | Trae Work CN | `%APPDATA%\TRAE SOLO CN` storage.json（AES 加密凭据） |
 | WorkBuddy | `%LOCALAPPDATA%\CodeBuddyExtension` 会话文件（5.x AES-256-GCM 加密，已还原解密） |
+| TeleAgent | `%USERPROFILE%\.local\share\TeleAgent` 凭据（Chromium v10 加密，DPAPI 主密钥解出 token） |
 
 **Trae 令牌自动续期**：Trae 的访问令牌约 8 天过期。脚本在令牌剩余不足 24 小时时，使用客户端设备密钥对（P-256 签名）调用官方 `ExchangeToken` 接口自动续期，并把新令牌按原加密格式写回 storage.json——客户端与脚本共用同一份凭据。续期前会自动备份原文件到 `~\.daily-checkin\backups\`。
 
@@ -118,6 +120,9 @@ node daily-checkin.js                     # 守护模式：常驻后台每天自
 **Q: 提示「WorkBuddy 凭据解密失败」？**
 通常是密钥与凭据不匹配——更换过 WorkBuddy 账号、重装过客户端，或客户端升级轮换了密钥。
 重新运行 `extract-workbuddy-key.ps1` 覆盖旧密钥即可；仍失败请确认 WorkBuddy 客户端处于已登录状态。
+
+**Q: 提示「TeleAgent 登录态已失效」？**
+TeleAgent 的登录令牌约 7 天有效，由客户端自动续期。打开一次 TeleAgent 客户端即可自动刷新，脚本次日会重新读取新令牌。
 
 **Q: 提示「命中风控 9074」？**
 Trae 服务端的设备指纹校验未通过，重启一次 TRAE 客户端即可恢复，脚本次日也会自动重试。

@@ -1,10 +1,10 @@
 /**
- * 每日自动签到脚本（增强版）：WorkBuddy / Trae Work CN / WPS 灵犀
+ * 每日自动签到脚本（增强版）：WorkBuddy / TeleAgent / Trae Work CN / WPS 灵犀
  *
  * 凭据全部从各应用本地存储实时读取（应用自身负责刷新令牌），脚本不落盘任何令牌。
  *
  * 用法:
- *   node daily-checkin.js [--once] [--dry-run] [--only=trae|workbuddy|lingxi]
+ *   node daily-checkin.js [--once] [--dry-run] [--only=trae|workbuddy|teleagent|lingxi]
  *   默认进入守护循环，每天自动签到；--once 只执行一轮立即退出。
  *
  * 特性:
@@ -16,6 +16,8 @@
  *
  * 各产品凭据来源:
  *   - WorkBuddy   %LOCALAPPDATA%\CodeBuddyExtension\...\workbuddy-desktop.info
+ *   - TeleAgent   %USERPROFILE%\.local\share\TeleAgent\users\<owner>\app-auth\token.json
+ *                 （Chromium v10 加密：Local State 的 DPAPI 主密钥 + AES-256-GCM）
  *   - Trae        %APPDATA%\TRAE SOLO CN\...\storage.json（AES 加密 blob，自动续期）
  *   - WPS 灵犀    %APPDATA%\WPS 灵犀\Partitions\lingxi-business-v2-*\Network\Cookies
  *                 （Chromium v10 加密：Local State 的 DPAPI 主密钥 + AES-256-GCM，需 node:sqlite）
@@ -319,6 +321,94 @@ async function checkinWorkbuddy() {
     return `今日已签到（连续 ${st.streak_days ?? '?'} 天），无需重复领取`;
   }
   throw new Error(`签到失败: HTTP ${claim.status}, code=${claim.data?.code}, msg=${claim.data?.msg}`);
+}
+
+// ---------------- TeleAgent（中国电信 星辰超级智能体） ----------------
+// 凭据: %USERPROFILE%\.local\share\TeleAgent\users\<ownerDir>\app-auth\token.json
+//   - Local State 的 os_crypt.encrypted_key = DPAPI 保护的 32B AES 主密钥（与灵犀同属 Chromium OSCrypt）
+//   - encryptedToken = "v10" + nonce(12) + AES-256-GCM 密文 + tag(16)，用同一主密钥解密
+// 签到: GET /user/portal/companyStore/v3/checkDayTask 查 action_status；未领则 GET jump_url
+//   （/user/portal/companyStore/checkTask?type=daily_login）领取每日 100 积分。
+
+const TELEAGENT_DATA = path.join(HOME, '.local', 'share', 'TeleAgent');
+const TELEAGENT_BASE = 'https://agent.teleai.com.cn/superCowork/sapi';
+
+function readTeleagentAuth() {
+  if (!fs.existsSync(path.join(TELEAGENT_DATA, 'Local State'))) {
+    throw new Error('未找到 TeleAgent 数据目录，请先安装并登录 TeleAgent 客户端');
+  }
+  const localState = JSON.parse(fs.readFileSync(path.join(TELEAGENT_DATA, 'Local State'), 'utf8'));
+  const key = dpapiUnprotectB64(localState.os_crypt.encrypted_key);
+  const owner = JSON.parse(fs.readFileSync(path.join(TELEAGENT_DATA, 'current-owner.json'), 'utf8'));
+  const tokenFile = path.join(TELEAGENT_DATA, 'users', owner.ownerDir, 'app-auth', 'token.json');
+  let tokenData;
+  try {
+    tokenData = JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
+  } catch {
+    throw new Error('未找到 TeleAgent 登录凭据，请打开 TeleAgent 客户端登录一次');
+  }
+  const raw = Buffer.from(tokenData.encryptedToken, 'base64');
+  if (raw.subarray(0, 3).toString('ascii') !== 'v10') {
+    throw new Error('TeleAgent 凭据格式异常（非 v10 密文），接口可能已变更');
+  }
+  const d = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(3, 15));
+  d.setAuthTag(raw.subarray(raw.length - 16));
+  const token = Buffer.concat([d.update(raw.subarray(15, raw.length - 16)), d.final()]).toString('utf8');
+  if (!token) throw new Error('TeleAgent 凭据解密结果为空，请打开客户端重新登录');
+  const deviceId = JSON.parse(fs.readFileSync(path.join(TELEAGENT_DATA, 'desktop-device-id.json'), 'utf8')).deviceId;
+  return { token, deviceId };
+}
+
+function teleagentHeaders(auth) {
+  return {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'X-Token': auth.token,
+    'X-Timestamp': Math.floor(Date.now() / 1000).toString(),
+    'X-Nonce': crypto.randomBytes(16).toString('hex'),
+    'X-App-Version': '3.2.0',
+    'X-OS-Type': 'windows',
+    'X-SuperAgent-Device-Id': auth.deviceId,
+    'User-Agent': 'TeleAgent/3.2.0',
+  };
+}
+
+async function teleagentBalance(headers) {
+  try {
+    const uc = await httpJson(`${TELEAGENT_BASE}/user/portal/companyStore/userCenter`, { headers });
+    const v = uc.data?.data?.current_points_balance;
+    return v !== undefined && v !== null && v !== '' ? `（当前积分 ${v}）` : '';
+  } catch { return ''; }
+}
+
+async function checkinTeleagent() {
+  const headers = teleagentHeaders(readTeleagentAuth());
+  const st = await httpJson(`${TELEAGENT_BASE}/user/portal/companyStore/v3/checkDayTask?theme=light`, { headers });
+  if (st.status === 401 || st.status === 403) {
+    throw new Error('TeleAgent 登录态已失效，请打开 TeleAgent 客户端重新登录');
+  }
+  if (st.status !== 200 || st.data?.code !== 200) {
+    throw new Error(`查询签到状态失败: HTTP ${st.status}, code=${st.data?.code}, msg=${st.data?.msg}`);
+  }
+  // 活动列表里 api 类型的每日签到项，jump_url 即领取动作地址
+  const daily = (st.data?.data?.activity_data || []).find(
+    (a) => a.action_type === 'api' && /checkTask/i.test(a.jump_url || '')
+  );
+  if (!daily) throw new Error('未找到每日签到活动，接口可能已变更');
+
+  if (daily.action_status === 'completed') {
+    return `今日已签到${await teleagentBalance(headers)}，无需重复领取`;
+  }
+  if (DRY_RUN) return '尚未签到（dry-run，跳过领取）';
+
+  const claimPath = daily.jump_url.replace('/superCowork/sapi', '');
+  const claim = await httpJson(`${TELEAGENT_BASE}${claimPath}`, { headers });
+  if (claim.status === 200 && (claim.data?.code === 200 || claim.data?.code === 0)) {
+    return `签到成功，积分 +100${await teleagentBalance(headers)}`;
+  }
+  const msg = claim.data?.msg || claim.data?.message || '';
+  if (/已领|重复|已签/.test(msg)) return `今日已签到${await teleagentBalance(headers)}，无需重复领取`;
+  throw new Error(`签到失败: HTTP ${claim.status}, code=${claim.data?.code}, msg=${msg}`);
 }
 
 // ---------------- Trae Work CN ----------------
@@ -807,6 +897,7 @@ async function checkinLingxiInner() {
 // ---------------- 签到编排 ----------------
 const TASKS = [
   ['WorkBuddy', checkinWorkbuddy],
+  ['TeleAgent', checkinTeleagent],
   ['Trae Work CN', checkinTrae],
   ['Lingxi 灵犀', checkinLingxi],
 ];
